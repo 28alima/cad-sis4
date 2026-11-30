@@ -91,6 +91,10 @@ Resources:
                          iam:AttachRolePolicy, iam:DetachRolePolicy, iam:UpdateAssumeRolePolicy,
                          iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:ListRoleTags]
                 Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${StackName}-*
+              - Sid: RunTheSamTransform
+                Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
               - Sid: ReadCodeArtifacts
                 Effect: Allow
                 Action: [s3:GetObject, s3:GetObjectVersion]
