@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: SIS 2 - orders API (HTTP API + Lambda + Step Functions + DynamoDB)
+Description: SIS 4 (built on SIS 2) - orders API (HTTP API + Lambda + Step Functions + DynamoDB)
 
 Parameters:
   TableName:
@@ -25,6 +25,7 @@ Globals:
     Environment:
       Variables:
         TABLE_NAME: !Ref TableName
+        LOG_LEVEL: INFO
 
 Resources:
   OrdersApi:
@@ -154,6 +155,37 @@ Resources:
         | filter ispresent(msg)
         | stats count(*) as n by msg
         | sort n desc
+
+  ErrorsByTypeQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: sis4/errors-by-type
+      LogGroupNames: [/aws/lambda/sis2-create-order, /aws/lambda/sis2-get-order, /aws/lambda/sis2-validate-order, /aws/lambda/sis2-charge-payment]
+      QueryString: |
+        fields @timestamp, level, fn, errorType, orderId
+        | filter level in ["WARN", "ERROR"]
+        | stats count(*) as n by errorType, fn
+        | sort n desc
+
+  LatencyByRouteQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: sis4/p95-latency-by-route
+      LogGroupNames: [/aws/lambda/sis2-create-order, /aws/lambda/sis2-get-order]
+      QueryString: |
+        filter ispresent(durationMs)
+        | stats pct(durationMs, 95) as p95, avg(durationMs) as avg, count(*) as calls by route
+        | sort p95 desc
+
+  OneOrderQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: sis4/one-order-end-to-end
+      LogGroupNames: [/aws/lambda/sis2-create-order, /aws/lambda/sis2-get-order, /aws/lambda/sis2-validate-order, /aws/lambda/sis2-charge-payment]
+      QueryString: |
+        fields @timestamp, fn, level, msg, errorType
+        | filter correlationId = "REPLACE-WITH-ORDER-ID"
+        | sort @timestamp asc
 
   OrdersDashboard:
     Type: AWS::CloudWatch::Dashboard

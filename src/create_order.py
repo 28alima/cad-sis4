@@ -1,12 +1,14 @@
 import json, os, time, uuid, boto3
 from datetime import datetime, timezone
 from botocore.exceptions import ClientError
+from slog import log, ms_since
 
 # INIT: clients are created once per execution environment
 ddb = boto3.client("dynamodb")
 sfn = boto3.client("stepfunctions")
 TABLE = os.environ["TABLE_NAME"]
 STATE_MACHINE = os.environ["STATE_MACHINE_ARN"]
+ROUTE = "POST /api/orders"
 
 
 def resp(code, body):
@@ -23,12 +25,24 @@ def emf(name, order_id):
 
 
 def handler(event, context):
+    t0 = time.perf_counter()
+    rid = context.aws_request_id
+    try:
+        return create(event, rid, t0)
+    except Exception as e:
+        log("ERROR", "unhandled error", route=ROUTE, requestId=rid, errorType=type(e).__name__,
+            error=str(e)[:200], durationMs=ms_since(t0))
+        raise
+
+
+def create(event, rid, t0):
     # POST /api/orders  body: {"customerId":"c42","sku":"SKU-77","qty":2,"total":48}
     try:
         body = json.loads(event.get("body") or "{}")
         qty = int(body.get("qty", 0))
         total = float(body.get("total", 0))
     except (ValueError, TypeError):
+        log("WARN", "bad request", route=ROUTE, requestId=rid, errorType="BadRequest", status=400, durationMs=ms_since(t0))
         return resp(400, {"error": "body must be JSON with numeric qty and total"})
 
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
@@ -52,8 +66,9 @@ def handler(event, context):
         )
     except ClientError as e:
         if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            print(json.dumps({"msg": "duplicate request", "orderId": order_id}))
             emf("DuplicateOrders", order_id)
+            log("INFO", "duplicate request", route=ROUTE, requestId=rid, orderId=order_id,
+                correlationId=order_id, status=200, durationMs=ms_since(t0))
             return resp(200, {"orderId": order_id, "duplicate": True})
         raise
 
@@ -63,5 +78,6 @@ def handler(event, context):
         input=json.dumps({"orderId": order_id, "customerId": customer, "sku": sku, "qty": qty, "total": total}),
     )
     emf("OrdersCreated", order_id)
-    print(json.dumps({"msg": "order accepted", "orderId": order_id, "request_id": context.aws_request_id}))
+    log("INFO", "order accepted", route=ROUTE, requestId=rid, orderId=order_id, correlationId=order_id,
+        sku=sku, qty=qty, status=202, durationMs=ms_since(t0))
     return resp(202, {"orderId": order_id, "status": "PENDING"})

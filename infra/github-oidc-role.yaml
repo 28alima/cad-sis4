@@ -1,0 +1,107 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: SIS 4 - GitHub Actions deploy role (OIDC, no keys) + CloudFormation execution role for cad-sis2
+
+Parameters:
+  OwnerId:
+    Type: String
+    Description: Numeric GitHub owner ID (immutable sub format)
+  RepoId:
+    Type: String
+    Description: Numeric GitHub repository ID of cad-sis4
+  StackName:
+    Type: String
+    Default: cad-sis2
+
+Resources:
+  # 1) The role GitHub Actions assumes. It can only hand work to CloudFormation and upload artifacts.
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: sis4-github-deploy
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  - repo:28alima/cad-sis4:environment:production
+                  - !Sub repo:28alima@${OwnerId}/cad-sis4@${RepoId}:environment:production
+      Policies:
+        - PolicyName: deploy-through-cloudformation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ChangeSetsOnOurStackOnly
+                Effect: Allow
+                Action: [cloudformation:CreateChangeSet, cloudformation:ExecuteChangeSet, cloudformation:DescribeChangeSet,
+                         cloudformation:DeleteChangeSet, cloudformation:DescribeStackEvents, cloudformation:GetTemplateSummary]
+                Resource:
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${StackName}/*
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
+              - Sid: ReadStacks
+                Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:ListStackResources, cloudformation:GetTemplateSummary, cloudformation:ValidateTemplate, cloudformation:GetTemplate]
+                Resource: '*'
+              - Sid: SamArtifactBucket
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource: ['arn:aws:s3:::aws-sam-cli-managed-default-*', 'arn:aws:s3:::aws-sam-cli-managed-default-*/*']
+              - Sid: PassOnlyTheExecRoleToCloudFormation
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CfnExecRole.Arn
+                Condition:
+                  StringEquals: {iam:PassedToService: cloudformation.amazonaws.com}
+              - Sid: SmokeTestReadOnly
+                Effect: Allow
+                Action: [cloudwatch:DescribeAlarms, codedeploy:ListDeployments, codedeploy:GetDeployment]
+                Resource: '*'
+
+  # 2) The role CloudFormation uses to change resources of cad-sis2. GitHub never holds these rights directly.
+  CfnExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: sis4-cfn-exec
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudformation.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: manage-cad-sis2-resources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AppServices
+                Effect: Allow
+                Action: [lambda:*, apigateway:*, states:*, sns:*, cloudwatch:*, logs:*, codedeploy:*, xray:*]
+                Resource: '*'
+              - Sid: OnlyRolesOfThisStack
+                Effect: Allow
+                Action: [iam:CreateRole, iam:DeleteRole, iam:GetRole, iam:PassRole, iam:TagRole, iam:UntagRole,
+                         iam:PutRolePolicy, iam:DeleteRolePolicy, iam:GetRolePolicy,
+                         iam:AttachRolePolicy, iam:DetachRolePolicy, iam:UpdateAssumeRolePolicy,
+                         iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:ListRoleTags]
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${StackName}-*
+              - Sid: ReadCodeArtifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: 'arn:aws:s3:::aws-sam-cli-managed-default-*/*'
+              - Sid: TagTheTable
+                Effect: Allow
+                Action: [dynamodb:DescribeTable, dynamodb:TagResource, dynamodb:ListTagsOfResource]
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/shop-orders
+
+Outputs:
+  DeployRoleArn:
+    Value: !GetAtt DeployRole.Arn
+  CfnExecRoleArn:
+    Value: !GetAtt CfnExecRole.Arn
