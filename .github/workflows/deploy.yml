@@ -1,0 +1,53 @@
+name: deploy
+on:
+  push:
+    branches: [main]
+permissions:
+  id-token: write   # lets the job ask GitHub for an OIDC token
+  contents: read
+env:
+  AWS_REGION: ap-southeast-2
+  STACK: cad-sis2
+  DEPLOY_ROLE: arn:aws:iam::189053741275:role/sis4-github-deploy
+  CFN_ROLE: arn:aws:iam::189053741275:role/sis4-cfn-exec
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - name: Lint templates and run unit tests
+        run: |
+          pip install -q cfn-lint pytest
+          cfn-lint template.yaml infra/*.yaml
+          python -m py_compile src/*.py
+          python -m pytest -q tests
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/setup-sam@v2
+        with: {use-installer: true}
+      - name: Get temporary AWS credentials (OIDC, no keys)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Deploy through CloudFormation (canary 10% for 5 min, rollback on alarm)
+        run: |
+          sam deploy --stack-name $STACK --region $AWS_REGION --role-arn $CFN_ROLE --resolve-s3 \
+            --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
+            --no-confirm-changeset --no-fail-on-empty-changeset \
+            --parameter-overrides AlertEmail=alimazheniskhan@gmail.com \
+            --tags Project=cad Environment=prod Owner=alima
+      - name: Smoke test
+        run: |
+          API=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          ID=smoke-${GITHUB_SHA::7}-${GITHUB_RUN_ATTEMPT}
+          curl -fsS -X POST $API/api/orders -H 'content-type: application/json' -H "idempotency-key: $ID" \
+               -d '{"customerId":"ci","sku":"SKU-77","qty":1,"total":10}'; echo
+          curl -fsS $API/api/orders/$ID; echo
+          aws cloudwatch describe-alarms --alarm-name-prefix sis2- --query "MetricAlarms[].[AlarmName,StateValue]" --output table
