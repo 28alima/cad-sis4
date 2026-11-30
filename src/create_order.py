@@ -9,6 +9,7 @@ sfn = boto3.client("stepfunctions")
 TABLE = os.environ["TABLE_NAME"]
 STATE_MACHINE = os.environ["STATE_MACHINE_ARN"]
 ROUTE = "POST /api/orders"
+RELEASE = "sis4-canary-test"
 
 
 def resp(code, body):
@@ -79,5 +80,5 @@ def create(event, rid, t0):
     )
     emf("OrdersCreated", order_id)
     log("INFO", "order accepted", route=ROUTE, requestId=rid, orderId=order_id, correlationId=order_id,
-        sku=sku, qty=qty, status=202, durationMs=ms_since(t0))
+        sku=sku, qty=qty, release=RELEASE, status=202, durationMs=ms_since(t0))
     return resp(202, {"orderId": order_id, "status": "PENDING"})
