@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: SIS 2 - orders API (HTTP API + Lambda + Step Functions + DynamoDB)
+
+Parameters:
+  TableName:
+    Type: String
+    Default: shop-orders
+  AlertEmail:
+    Type: String
+    Description: E-mail that receives alarm notifications
+  WebOrigin:
+    Type: String
+    Default: https://d26luo79nj5jfd.cloudfront.net
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+    AutoPublishAlias: prod
+    Tracing: Active
+    CodeUri: src/
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref TableName
+
+Resources:
+  OrdersApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref WebOrigin]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type, idempotency-key]
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+  CreateOrderFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: sis2-create-order
+      Handler: create_order.handler
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref OrderWorkflow
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+            - Effect: Allow
+              Action: states:StartExecution
+              Resource: !Ref OrderWorkflow
+      Events:
+        Create:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /api/orders
+            Method: post
+
+  GetOrderFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: sis2-get-order
+      Handler: get_order.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+      Events:
+        Get:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrdersApi
+            Path: /api/orders/{id}
+            Method: get
+
+  ValidateOrderFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: sis2-validate-order
+      Handler: validate_order.handler
+
+  ChargePaymentFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: sis2-charge-payment
+      Handler: charge_payment.handler
+
+  OrderWorkflow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: sis2-order-workflow
+      Type: STANDARD
+      Tracing:
+        Enabled: true
+      DefinitionUri: statemachine/order.asl.json
+      DefinitionSubstitutions:
+        ValidateFnArn: !Ref ValidateOrderFn.Alias
+        ChargeFnArn: !Ref ChargePaymentFn.Alias
+        TableName: !Ref TableName
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ValidateOrderFn
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ChargePaymentFn
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}
+            - Effect: Allow
+              Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+              Resource: '*'
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: sis2-alarms
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  WorkflowFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: sis2-orders-failed
+      AlarmDescription: An order workflow ended in Failed (rejected order or broken step)
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref OrderWorkflow
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  OrdersQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: sis2/orders-by-result
+      LogGroupNames: [/aws/lambda/sis2-create-order]
+      QueryString: |
+        fields @timestamp, msg, orderId
+        | filter ispresent(msg)
+        | stats count(*) as n by msg
+        | sort n desc
+
+  OrdersDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: sis2-orders
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Traffic: API requests and orders created","region":"${AWS::Region}","stat":"Sum","period":60,
+            "metrics":[["AWS/ApiGateway","Count","ApiId","${OrdersApi}"],["CAD/Orders","OrdersCreated","Service","orders-api"],["CAD/Orders","DuplicateOrders","Service","orders-api"]]}},
+          {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Errors: API 5xx, Lambda errors, failed workflows","region":"${AWS::Region}","stat":"Sum","period":60,
+            "metrics":[["AWS/ApiGateway","5xx","ApiId","${OrdersApi}"],["AWS/Lambda","Errors","FunctionName","sis2-create-order"],["AWS/States","ExecutionsFailed","StateMachineArn","${OrderWorkflow}"]]}},
+          {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Latency: p95 (ms)","region":"${AWS::Region}","stat":"p95","period":60,
+            "metrics":[["AWS/ApiGateway","Latency","ApiId","${OrdersApi}"],["AWS/Lambda","Duration","FunctionName","sis2-create-order"]]}},
+          {"type":"metric","x":12,"y":6,"width":6,"height":6,"properties":{"title":"Saturation: concurrent executions","region":"${AWS::Region}","stat":"Maximum","period":60,
+            "metrics":[["AWS/Lambda","ConcurrentExecutions","FunctionName","sis2-create-order"]]}},
+          {"type":"alarm","x":18,"y":6,"width":6,"height":6,"properties":{"title":"Alarm","alarms":["${WorkflowFailedAlarm.Arn}"]}}
+        ]}
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${OrdersApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+  ApiDomain:
+    Value: !Sub ${OrdersApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+  StateMachineArn:
+    Value: !Ref OrderWorkflow

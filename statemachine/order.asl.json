@@ -1,0 +1,104 @@
+{
+  "Comment": "SIS 2 order workflow: validate -> reserve stock -> charge -> confirm, with compensation",
+  "StartAt": "ValidateOrder",
+  "States": {
+    "ValidateOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": { "FunctionName": "${ValidateFnArn}", "Payload.$": "$" },
+      "ResultSelector": { "ok.$": "$.Payload.ok" },
+      "ResultPath": "$.validation",
+      "TimeoutSeconds": 30,
+      "Retry": [{
+        "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+        "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+      }],
+      "Catch": [
+        { "ErrorEquals": ["ValidationError"], "ResultPath": "$.error", "Next": "MarkRejected" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkRejected" }
+      ],
+      "Next": "ReserveStock"
+    },
+    "ReserveStock": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": { "PK": { "S.$": "States.Format('PRODUCT#{}', $.sku)" }, "SK": { "S": "STOCK" } },
+        "UpdateExpression": "SET stock = stock - :q",
+        "ConditionExpression": "stock >= :q",
+        "ExpressionAttributeValues": { ":q": { "N.$": "States.Format('{}', $.qty)" } }
+      },
+      "ResultPath": null,
+      "TimeoutSeconds": 30,
+      "Catch": [
+        { "ErrorEquals": ["DynamoDB.ConditionalCheckFailedException"], "ResultPath": "$.error", "Next": "MarkRejected" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkRejected" }
+      ],
+      "Next": "ChargePayment"
+    },
+    "ChargePayment": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": { "FunctionName": "${ChargeFnArn}", "Payload.$": "$" },
+      "ResultSelector": { "status.$": "$.Payload.status" },
+      "ResultPath": "$.payment",
+      "TimeoutSeconds": 30,
+      "Retry": [{
+        "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+        "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2, "JitterStrategy": "FULL"
+      }],
+      "Catch": [
+        { "ErrorEquals": ["PaymentDeclined"], "ResultPath": "$.error", "Next": "ReleaseStock" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ReleaseStock" }
+      ],
+      "Next": "IsPaid"
+    },
+    "IsPaid": {
+      "Type": "Choice",
+      "Choices": [{ "Variable": "$.payment.status", "StringEquals": "PAID", "Next": "MarkConfirmed" }],
+      "Default": "ReleaseStock"
+    },
+    "MarkConfirmed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": { "PK": { "S.$": "States.Format('ORDER#{}', $.orderId)" }, "SK": { "S": "META" } },
+        "UpdateExpression": "SET #s = :s, GSI1PK = :g",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": { ":s": { "S": "CONFIRMED" }, ":g": { "S": "STATUS#CONFIRMED" } }
+      },
+      "ResultPath": null,
+      "Next": "OrderConfirmed"
+    },
+    "OrderConfirmed": { "Type": "Succeed" },
+    "ReleaseStock": {
+      "Comment": "Compensation (saga): undo ReserveStock when payment fails",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": { "PK": { "S.$": "States.Format('PRODUCT#{}', $.sku)" }, "SK": { "S": "STOCK" } },
+        "UpdateExpression": "SET stock = stock + :q",
+        "ExpressionAttributeValues": { ":q": { "N.$": "States.Format('{}', $.qty)" } }
+      },
+      "ResultPath": null,
+      "Next": "MarkRejected"
+    },
+    "MarkRejected": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": { "PK": { "S.$": "States.Format('ORDER#{}', $.orderId)" }, "SK": { "S": "META" } },
+        "UpdateExpression": "SET #s = :s, GSI1PK = :g",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": { ":s": { "S": "REJECTED" }, ":g": { "S": "STATUS#REJECTED" } }
+      },
+      "ResultPath": null,
+      "Next": "OrderRejected"
+    },
+    "OrderRejected": { "Type": "Fail", "Error": "OrderRejected", "Cause": "Order rejected: invalid input, out of stock or payment declined" }
+  }
+}

@@ -1,0 +1,5 @@
+fields @timestamp, msg, orderId
+| filter ispresent(msg)
+| stats count(*) as n by msg
+| sort n desc
+
